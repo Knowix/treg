@@ -53,6 +53,7 @@ import time
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from functools import partial, wraps
 from itertools import takewhile
@@ -99,6 +100,7 @@ from .application.catalog_reader import CatalogReader
 from .application import auth as auth_use_cases
 from .bootstrap_handlers import SATURATED, SATURATED_HEADERS, report_busy, token_refusal
 from .domain.governance import teams
+from .domain.governance.usage import day_start_utc
 from .domain.identity.access import Caller, identify, require_member
 from .infra.db import answers_db_busy, session_maker
 from .domain import asynctasks
@@ -1247,6 +1249,10 @@ class BalanceOut(TypedDict, total=False):
     balance_usd: float | None
     balance_micro: int | None
     holds_micro: int | None
+    daily_spend_cap_micro: int | None   # this caller's own limit on treg's keys; null = none applies
+    spent_today_micro: int | None       # committed against it since 00:00 UTC; 0 when none applies
+    remaining_today_micro: int | None
+    spend_cap_resets_at: str | None
     error: str | None
     detail: str | None
     teams: list[str] | None         # when a person is in several and none is active
@@ -6471,7 +6477,9 @@ async def task_status(call_id: str, ctx: Context, wait_seconds: int = 0) -> Anno
 @mcp.tool(
     description=(
         "The team's prepaid balance in USD, and any spend currently in flight. Check it when a call "
-        "is refused for funds, or before a job that will make many calls."
+        "is refused for funds, or before a job that will make many calls. When a daily spend limit "
+        "applies to you, it also gives daily_spend_cap_micro, spent_today_micro, remaining_today_micro "
+        "and spend_cap_resets_at (00:00 UTC)."
     ),
     annotations=_READS,
     structured_output=True
@@ -6507,13 +6515,19 @@ async def _balance_impl(ctx: Context) -> BalanceOut:
             return {"error": "could not read the balance", **_refusal(exc)}
         async with session_maker() as db:
             body = await billing.balance_of(db, caller)
+            spend_cap, spent = await billing.member_spend_today(db, caller)
         whose = await _whose_grant(grant, slug, oauth=_oauth_claims(token) is not None)
         out = {
             **whose,
             "balance_usd": round((body.get("balance_micro") or 0) / 1_000_000, 6),
             "balance_micro": body.get("balance_micro"),
             "holds_micro": sum(int(h.get("amount_micro") or 0) for h in body.get("holds") or []),
+            "daily_spend_cap_micro": spend_cap,
+            "spent_today_micro": spent,
+            "remaining_today_micro": None if spend_cap is None else max(0, spend_cap - spent),
         }
+        if spend_cap is not None:
+            out["spend_cap_resets_at"] = (day_start_utc() + timedelta(days=1)).isoformat() + "Z"
         if body.get("signup_credit_note"):
             out["hint"] = body["signup_credit_note"]
         usage.outcome = "ok"

@@ -183,19 +183,20 @@ The user can replace $0.01: in the binary CLI, `treg` shows theirs and `treg con
 - **Read the `cost` block, not only the headline.** `per_call` is flat. `unit: row` is priced per
   returned row, and its `~$/call` assumes a 20-row page. `unit: target`, `domain` or `keyword` is
   priced per thing you ask about: a body listing ten domains pays for ten.
-- **For variable pricing**, `usd_range` shows a price span when available, and `price` (a sentence) is
-  the cost to plan with; `usd_per_call` stays the list quote.
+- **Variable pricing:** `usd_range` shows a price span, and `price` (a sentence) is the cost to plan
+  with; `usd_per_call` stays the list quote.
 - **A hard ceiling per call:** `X-Treg-Route-Max-Cost: <usd>` (`max_cost_usd` over MCP) refuses a call
   that would reserve more (402 `route_max_cost`, not charged). It caps one request, not a loop, and a
   direct call has no default.
 - **Daily free.** Choose tools independently of `daily_free`. When available, append `:free` to the id
-  (`treg call <id>:free` or MCP `endpoint_id`). Only drop `:free` if the user allows paid calls.
+  (`treg call <id>:free` or MCP `endpoint_id`).
   `:free` never charges. It uses only $0 or sponsored providers on routes. $0 tools have no daily count.
 - **Repeat questions are cheaper.** An answer from treg's archive (`X-Treg-Cache: hit`) costs 10% after
   the team's first call on that question. `Cache-Control: no-cache` forces a live call.
 - **`X-Treg-Served-Via: own-key-fallback`** means the team's own key failed and treg's key served the
   call, billed. Tell the human their key needs attention.
 - `treg balance` shows the balance and recent charges; `treg topup` adds funds.
+- MCP `balance` shows your daily spend limit and today's spend.
 
 ## When a call fails
 

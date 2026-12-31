@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 from httpx import AsyncClient
@@ -235,3 +236,60 @@ async def test_a_slot_given_back_after_midnight_leaves_the_new_day_alone(clients
         await db.commit()
         await db.refresh(member)
         assert member.calls_today == 0
+
+
+def _mcp_ctx(token: str):
+    return SimpleNamespace(
+        headers={"Authorization": f"Bearer {token}", "User-Agent": "pytest"},
+        session=SimpleNamespace(client_params=SimpleNamespace(client_info=SimpleNamespace(name=""))),
+    )
+
+
+async def test_mcp_balance_shows_the_callers_limit_and_todays_spend(clients, platform_on):
+    from treg import mcp
+
+    org_id = await _org_id(clients)
+    await clients.patch(f"/orgs/{org_id}/settings", json={"member_daily_spend_cap_micro": 3 * EP_MICRO})
+    agent = await _agent(clients, org_id, "rep-balance")
+
+    before = await mcp.balance(_mcp_ctx(agent["token"]))
+    assert "balance_usd" in before, before
+    assert (before["daily_spend_cap_micro"], before["spent_today_micro"],
+            before["remaining_today_micro"]) == (3 * EP_MICRO, 0, 3 * EP_MICRO)
+    assert before["spend_cap_resets_at"] == (
+        usage_policy.day_start_utc() + timedelta(days=1)).isoformat() + "Z"
+
+    assert (await _call(clients, agent["token"], 1)).status_code == 200
+    after = await mcp.balance(_mcp_ctx(agent["token"]))
+    assert (after["spent_today_micro"], after["remaining_today_micro"]) == (EP_MICRO, 2 * EP_MICRO)
+    me = (await clients.get("/usage/me", headers={"X-Treg-Token": agent["token"]})).json()
+    assert (me["daily_spend_cap_micro"], me["spent_today_micro"]) == (
+        after["daily_spend_cap_micro"], after["spent_today_micro"])
+
+
+async def test_mcp_balance_without_a_limit_has_no_cap_or_remaining(clients, platform_on):
+    from treg import mcp
+
+    org_id = await _org_id(clients)
+    await clients.patch(f"/orgs/{org_id}/settings", json={"member_daily_spend_cap_micro": EP_MICRO})
+    out = await mcp.balance(_mcp_ctx(clients.headers["X-Treg-Token"]))   # the owner never inherits it
+    assert "balance_usd" in out, out
+    assert out["daily_spend_cap_micro"] is None and out["remaining_today_micro"] is None
+    assert out["spent_today_micro"] == 0
+    assert out.get("spend_cap_resets_at") is None
+
+
+async def test_mcp_balance_remaining_never_goes_below_zero(clients, platform_on):
+    from treg import mcp
+
+    org_id = await _org_id(clients)
+    await clients.patch(f"/orgs/{org_id}/settings", json={"member_daily_spend_cap_micro": 1_000_000})
+    agent = await _agent(clients, org_id, "rep-over")
+    assert (await _call(clients, agent["token"], 1)).status_code == 200
+    r = await clients.patch(f"/orgs/{org_id}/members/{agent['user_id']}/spend-cap",
+                            json={"daily_spend_cap_micro": 0})
+    assert r.status_code == 200, r.text
+
+    out = await mcp.balance(_mcp_ctx(agent["token"]))
+    assert (out["daily_spend_cap_micro"], out["spent_today_micro"]) == (0, EP_MICRO)
+    assert out["remaining_today_micro"] == 0

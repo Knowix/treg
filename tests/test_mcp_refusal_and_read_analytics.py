@@ -599,7 +599,8 @@ async def test_alias_balance_usage(clients, posthog_events):
     token = clients.headers["X-Treg-Token"]
     async with paired_mcp_session() as client:
         out = await _call_tool(client, "balance", {}, token, {"User-Agent": UA}, path="/mcp/v2/")
-    assert set(out) == {"team", "team_name", "identity", "balance_micro", "balance_usd", "holds_micro"}
+    assert set(out) == {"team", "team_name", "identity", "balance_micro", "balance_usd", "holds_micro",
+                        "daily_spend_cap_micro", "spent_today_micro", "remaining_today_micro"}
     event, = await posthog_events("mcp_balance_called")
     p = _assert_event(event, token, auth_kind="identity", slug=out["team"])
     assert p["outcome"] == "ok" and p.keys() & out.keys() == {"team"}

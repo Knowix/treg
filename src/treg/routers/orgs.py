@@ -18,7 +18,7 @@ from .. import providers as _providers
 from ..application import call_record_partitions, call_usage, key_spend
 from ..application import enterprise_sso
 from ..application import home as home_app
-from ..application import images, public_skills
+from ..application import billing, images, public_skills
 from ..application.onboard import demo as demo_seed
 from ..application import archive_erasure
 from ..application import signup as signup_use_cases
@@ -910,9 +910,7 @@ async def my_usage(
     """The caller's own usage today + cap for the active org — so a member sees 'used / cap' without
     admin access. `cap` is -1 when unlimited. Counted as the members list counts it."""
     used = await _used_today_by_user(db, caller.org_id)
-    spend_cap = budget_policy.member_daily_spend_cap(caller.membership, caller.org)
-    spent = (await ledger.member_spent_since(db, caller.membership.id, usage_policy.day_start_utc())
-             if spend_cap is not None else 0)
+    spend_cap, spent = await billing.member_spend_today(db, caller)
     return {"org": caller.org.slug, "used_today": used.get(caller.email, 0),
             "cap": caller.membership.daily_call_cap,
             "daily_spend_cap_micro": spend_cap, "spent_today_micro": spent}

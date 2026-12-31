@@ -63,6 +63,8 @@ from ..models import CreditBlock, EnterpriseSSO, EnterpriseSSOIdentity, Enterpri
 from ..infra.db import session_maker
 from ..domain.identity.access import Caller, role_at_least
 from ..domain.identity import promotions
+from ..domain.governance import budgets as budget_policy
+from ..domain.governance import usage as usage_policy
 from .call import allowance as call_allowance
 from . import affiliate_bonus, affiliates, enterprise_sso, lifecycle_email
 
@@ -2938,6 +2940,15 @@ async def cleanup_canceled_workos(org_id: int) -> dict:
         await db.commit()
     return {"org_id": org_id, "directories_deleted": len(directories) if organization else 0,
             "connections_deleted": len(connections) if organization else 0}
+
+
+async def member_spend_today(db: AsyncSession, caller: Caller) -> tuple[int | None, int]:
+    """The caller's daily spend limit on treg's keys and what they committed against it since
+    00:00 UTC, both in micro-USD. `(None, 0)` when no limit applies to them."""
+    cap = budget_policy.member_daily_spend_cap(caller.membership, caller.org)
+    if cap is None:
+        return None, 0
+    return cap, await ledger.member_spent_since(db, caller.membership.id, usage_policy.day_start_utc())
 
 
 async def balance_of(db: AsyncSession, caller: Caller, *, limit: int = 20, offset: int = 0) -> dict:

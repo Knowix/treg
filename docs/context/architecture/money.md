@@ -1950,7 +1950,10 @@ The team default is set with `PATCH /orgs/{id}/settings` (`member_daily_spend_ca
 clears it). Setting it means "this, for all": `budget_policy.reset_member_spend_caps` clears every
 member's and agent's own figure in the same transaction; owners and admins keep theirs. One
 member's figure is set with `PATCH /orgs/{id}/members/{user_id}/spend-cap`, an agent's at
-mint time. The roster and `GET /usage/me` show the figure in force and `spent_today_micro`.
+mint time. The roster and `GET /usage/me` show the figure in force and `spent_today_micro`. The
+MCP `balance` tool shows the caller's own figure too, read through the same
+`billing.member_spend_today`, with `remaining_today_micro` (never below 0) and `spend_cap_resets_at`;
+without a limit the cap and the remainder are null and the spend is 0.
 
 ## Checking the work (`reconcile.py`)
 
