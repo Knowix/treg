@@ -14,6 +14,7 @@ import pytest
 
 from treg import mcp
 
+pytestmark = pytest.mark.usefixtures("tool_judges_the_bearer")
 
 async def _own_echo_tool(clients) -> None:
     sid = (await clients.post("/secrets", json={"name": "echo-k", "value": "SEK"})).json()["id"]

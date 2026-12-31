@@ -117,7 +117,7 @@ async def test_mcp_aliases_preserve_the_wire_contract_and_challenge(monkeypatch,
             assert blocked.status_code == 403
 
 
-async def test_team_unknown_argument_fallback_respects_explicit_method():
+async def test_team_unknown_argument_fallback_respects_explicit_method(tool_judges_the_bearer):
     args = {"endpoint_id": "not.a.catalog.endpoint", "payload": {}}
     async with paired_mcp_session() as client:
         team = await _call_tool(client, "call", args, "opaque-test-token", path="/mcp/")
@@ -851,7 +851,7 @@ async def test_own_key_credit_hold_stops_retries_on_both_paths(clients, monkeypa
     assert "Team → Billing" not in team["hint"]
 
 
-async def test_dead_key_names_the_live_mcp_connection(clients):
+async def test_dead_key_names_the_live_mcp_connection(clients, tool_judges_the_bearer):
     args = {"endpoint_id": "anymailfinder.account"}
     async with paired_mcp_session() as client:
         team = await _call_tool(client, "call", args, "dead-token", path="/mcp/")

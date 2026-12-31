@@ -1158,7 +1158,7 @@ async def test_team_mcp_task_status_reports_expired_unpollable_and_unknown_tasks
 
 
 async def test_team_mcp_task_status_telemetry_omits_unverified_caller_call_id(
-    clients, monkeypatch, replicate_platform, posthog_events,
+    clients, monkeypatch, replicate_platform, posthog_events, tool_judges_the_bearer,
 ):
     from test_mcp import _call_tool, mcp_session
     from treg import mcp as treg_mcp

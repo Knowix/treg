@@ -771,6 +771,21 @@ async def drain_background_writes():
 
 
 @pytest.fixture
+def tool_judges_the_bearer(monkeypatch):
+    """For a test of a tool's own answer to a placeholder or dead bearer: the MCP transport still
+    checks signature and expiry, but leaves the grant or key read to the tool, as it does for a
+    credential it cannot judge (an unpinned identity, or a database it could not read)."""
+    from treg import mcp
+
+    verdict = mcp.RequireAuthForProtectedTools._token_verdict
+
+    async def without_read(self, scope, *, read=False):
+        return await verdict(self, scope)
+
+    monkeypatch.setattr(mcp.RequireAuthForProtectedTools, "_token_verdict", without_read)
+
+
+@pytest.fixture
 def connections_held_here():
     """How many pooled connections the calling asyncio task holds right now, across every engine.
 

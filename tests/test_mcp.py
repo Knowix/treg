@@ -736,8 +736,8 @@ async def test_deleted_team_key_cannot_fall_back_to_the_remaining_team(clients):
     assert deleted.status_code == 200
     assert len((await clients.get("/orgs")).json()) == 1
     async with mcp_session(clients) as c:
-        out = await _call_tool(c, "balance", {}, token=team["token"])
-    assert out["detail"] == "revoked key" and "balance_usd" not in out
+        r = await _post_balance(c, team["token"])
+    assert "balance_usd" not in _assert_dead(r, "static_key")
 
 
 async def test_a_revoked_team_key_names_the_oauth_repair_not_a_missing_team(clients):
@@ -759,9 +759,9 @@ async def test_a_revoked_team_key_names_the_oauth_repair_not_a_missing_team(clie
     assert revoked.status_code == 200, revoked.text
 
     async with mcp_session(clients) as c:
-        out = await _call_tool(c, "balance", {}, token=token)
+        out = _assert_dead(await _post_balance(c, token), "static_key")
     assert "no longer available" not in json.dumps(out), out
-    assert "not signed in" in out.get("error", ""), out
+    assert "saved in this MCP client's config" in out["error_description"], out
     assert "treg mcp install --oauth" in out.get("hint", ""), out
     assert "separate from the CLI login" in out.get("hint", ""), out
     assert "treg update" in out.get("hint", ""), out
@@ -792,8 +792,9 @@ async def test_one_team_cannot_read_another_teams_tools(clients):
 
 
 async def test_call_refuses_an_endpoint_that_does_not_exist(clients):
+    token = clients.headers["X-Treg-Token"]
     async with mcp_session(clients) as c:
-        out = await _call_tool(c, "call", {"endpoint_id": "nope.not.real"}, token="tok_whatever")
+        out = await _call_tool(c, "call", {"endpoint_id": "nope.not.real"}, token=token)
     assert "unknown endpoint" in out.get("error", "")
     assert "catalog_search" in out.get("hint", "")   # names the way out, rather than leaving it guessing
 
@@ -920,7 +921,7 @@ async def test_every_tool_declares_what_it_RETURNS(clients):
         assert t.output_schema.get("properties"), f"{t.name}'s schema is empty"
 
 
-async def test_the_output_schema_does_not_BREAK_the_error_paths(clients):
+async def test_the_output_schema_does_not_BREAK_the_error_paths(clients, tool_judges_the_bearer):
     """Required fields must be present even in a refusal so the SDK can return its guidance."""
     from treg.mcp import mcp as server
 
@@ -1479,20 +1480,14 @@ async def test_auth_middleware_preserves_a_real_mid_body_disconnect() -> None:
     ]
 
 
-async def test_a_BAD_token_is_the_tool_s_business_not_the_transport_s(clients):
-    """The challenge fires only when there is NO credential. Deciding whether a token is valid needs
-    the database, and doing that in transport middleware would put a second authentication
-    implementation in front of the first. A garbage bearer still answers 200 at the transport and
-    the tool names the OAuth repair command (MCP grant ≠ CLI login)."""
+async def test_a_BAD_token_is_a_401_the_client_acts_on(clients):
+    """A garbage bearer reaches no tool: a 200 whose tool result says "not signed in" left clients
+    showing Connected. The tool call answers 401 `invalid_token`, read by the same lookup the tool
+    makes, and the body names the saved-key repair (MCP grant is not CLI login)."""
     async with mcp_session(clients) as c:
-        r = await c.post("http://localhost/mcp/", json={
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "balance", "arguments": {}}},
-            headers={**MCP_HEADERS, "Authorization": "Bearer not-a-real-token"})
-    assert r.status_code == 200
-    body = json.loads(r.json()["result"]["content"][0]["text"])
-    assert "error" in body
-    assert "treg mcp install --oauth" in body.get("hint", ""), body
+        r = await _post_balance(c, "not-a-real-token")
+    body = _assert_dead(r, "static_key")
+    assert "treg mcp install --oauth" in body["hint"], body
 
 
 async def test_call_accepts_an_ARRAY_body(clients):
@@ -1952,6 +1947,109 @@ async def test_a_wrong_audience_access_token_gets_401_invalid_token(clients):
             headers={**MCP_HEADERS, "Authorization": f"Bearer {other}"})
     assert r.status_code == 401, r.text
     assert 'error="invalid_token"' in r.headers.get("www-authenticate", "")
+
+
+async def _post_balance(c, token: str):
+    return await c.post("http://localhost/mcp/", json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "balance", "arguments": {}}},
+        headers={**MCP_HEADERS, "Authorization": f"Bearer {token}"})
+
+
+def _assert_dead(r, credential: str) -> dict:
+    """A dead credential's 401: the challenge an OAuth client acts on, and a body naming the kind."""
+    assert r.status_code == 401, r.text
+    challenge = r.headers.get("www-authenticate", "")
+    assert challenge.startswith('Bearer error="invalid_token"') and "resource_metadata=" in challenge, challenge
+    body = r.json()
+    assert body["error"] == "invalid_token" and body["credential"] == credential, body
+    return body
+
+
+async def _signed_up(clients, email: str) -> tuple[str, int, int]:
+    from treg.domain.identity import session
+    token = (await verified_signup(clients, json={"email": email})).json()["token"]
+    org_id = (await clients.get("/auth/me", headers={"X-Treg-Token": token})).json()["org_id"]
+    return token, session.read_identity_claims(token)["uid"], org_id
+
+
+def _access(token: str, uid: int, org_id: int) -> str:
+    from treg.domain.identity import mcp_oauth, session
+    return mcp_oauth.make_access_token(user_id=uid, org_id=org_id, audience=mcp_oauth.mcp_resource_url(),
+                                       scope=" ".join(mcp_oauth.BASE_SCOPES),
+                                       token_version=session.read_identity_claims(token)["tv"])
+
+
+@pytest.mark.parametrize("kind", ["garbage", "broken_signature", "expired", "browser_session"])
+async def test_a_dead_saved_key_gets_401_invalid_token_naming_the_saved_key(clients, kind):
+    """A key saved in an MCP config (`treg mcp install`, or set by hand) that no longer verifies is a
+    401 at the transport, not a 200 whose tool result says "not signed in" while the client shows
+    Connected. The body says it is the saved key, and names that repair rather than a refresh."""
+    from treg.domain.identity import session
+    token, uid, _ = await _signed_up(clients, f"dead-saved-{kind.replace('_', '-')}@superdesign.dev")
+    payload, signature = token.split(".", 1)
+    dead = {
+        "garbage": "not-a-real-token",
+        "broken_signature": f"{payload}.{'A' * len(signature)}",
+        "expired": session.make_identity(user_id=uid, ttl=-60),
+        "browser_session": session.make_session(uid),
+    }[kind]
+    async with mcp_session(clients) as c:
+        body = _assert_dead(await _post_balance(c, dead), "static_key")
+    from treg import mcp
+    assert body["hint"] == mcp._dead_mcp_key_problem()["hint"]
+
+
+@pytest.mark.parametrize("ended", ["tokens_revoked", "team_deleted", "membership_ended"])
+async def test_a_signed_live_access_token_whose_grant_is_gone_gets_401_invalid_token(clients, ended):
+    """The access token still verifies and has not expired, but what it grants is gone: the user
+    revoked their tokens (`token_version`), or the team it names was deleted or left. The tool call
+    answers 401 `invalid_token`, so the client runs its refresh grant, which fails, and asks the
+    person to authorize again, instead of showing Connected while every tool says "not signed in"."""
+    from treg.infra.db import session_maker
+    from treg.models import Membership
+    from sqlmodel import select
+
+    token, uid, org_id = await _signed_up(clients, f"grant-gone-{ended.replace('_', '-')}@superdesign.dev")
+    if ended != "tokens_revoked":
+        team = (await clients.post("/orgs", json={"name": "Granted Team"}, headers={"X-Treg-Token": token})).json()
+        org_id = team["org_id"]
+    access = _access(token, uid, org_id)
+    async with mcp_session(clients) as c:
+        assert "balance_usd" in await _call_tool(c, "balance", {}, token=access)
+        if ended == "tokens_revoked":
+            r = await clients.post("/auth/revoke-tokens", headers={"X-Treg-Token": token})
+            assert r.status_code == 200, r.text
+        elif ended == "team_deleted":
+            r = await clients.delete(f"/orgs/{org_id}", params={"confirm": team["org"]},
+                                     headers={"X-Treg-Token": team["token"]})
+            assert r.status_code == 200, r.text
+        else:
+            async with session_maker() as db:
+                await db.delete((await db.execute(select(Membership).where(
+                    Membership.org_id == org_id, Membership.user_id == uid))).scalar_one())
+                await db.commit()
+        listed = await _rpc(c, "tools/list", {}, access)
+        body = _assert_dead(await _post_balance(c, access), "oauth_access_token")
+    assert listed.status_code == 200, "the handshake and tools/list stay free of the database"
+    assert "OAuth access token" in body["error_description"] and "/mcp" in body["hint"], body
+    assert "treg mcp install" not in body["hint"], "a refresh, not the saved-key repair"
+
+
+async def test_live_credentials_still_reach_the_tool(clients):
+    """The dead-credential 401 must not catch a live one: a signed Default key, a managed team key
+    (`treg_…`, unsigned, read by hash), a revoked key's live sibling, and an OAuth access token."""
+    token, uid, org_id = await _signed_up(clients, "live-creds@superdesign.dev")
+    keys = f"/orgs/{org_id}/api-keys"
+    managed = (await clients.post(keys, json={"name": "worker"}, headers={"X-Treg-Token": token})).json()
+    revoked = (await clients.post(keys, json={"name": "gone"}, headers={"X-Treg-Token": token})).json()
+    assert managed["secret"].startswith("treg_") and "." not in managed["secret"]
+    gone = await clients.post(f"{keys}/{revoked['id']}/revoke", headers={"X-Treg-Token": token})
+    assert gone.status_code == 200, gone.text
+    async with mcp_session(clients) as c:
+        for live in (token, managed["secret"], _access(token, uid, org_id)):
+            assert "balance_usd" in await _call_tool(c, "balance", {}, token=live)
+        _assert_dead(await _post_balance(c, revoked["secret"]), "static_key")
 
 
 async def test_the_same_key_through_MCP_bills_once(clients, monkeypatch):

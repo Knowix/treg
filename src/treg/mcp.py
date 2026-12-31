@@ -1769,7 +1769,7 @@ async def _teams(grant: _Grant) -> list[dict]:
 
 def _refusal(exc: HTTPException) -> dict:
     """Keep the member refusal and explain how to repair this MCP connection."""
-    if exc.detail in ("revoked key", "invalid token"):
+    if exc.detail in _DEAD_KEY_DETAILS:
         return {"detail": exc.detail, "hint": _dead_mcp_key_problem()["hint"]}
     refusal = token_refusal(exc.detail) or {"detail": str(exc.detail)}
     if exc.detail == "disabled key":
@@ -1970,6 +1970,8 @@ def _body(r: httpx.Response, *, binary_size: int | None = None) -> Any:
 
 
 _DEAD_KEY_ERROR = "not signed in, or this token is invalid or expired"
+# The refusals of `require_member` that mean the saved key itself is dead.
+_DEAD_KEY_DETAILS = ("invalid token", "revoked key")
 _DISABLED_KEY_ERROR = "not signed in because this MCP key is disabled"
 _PINNED_TEAM_ERROR_PREFIX = "the team named in this grant ("
 _NO_TEAMS_ERROR = "this account is not a member of any team"
@@ -6638,6 +6640,31 @@ class NormalizeMCPPath:
         return await self.app(scope, receive, send)
 
 
+_DEAD_OAUTH = "oauth_access_token"
+_DEAD_STATIC = "static_key"
+
+
+def _dead_oauth_hint() -> str:
+    return ("This MCP client's OAuth access token is expired or its grant was revoked (tokens "
+            "revoked, or the team left or deleted). The client should refresh or re-authorize on its "
+            "own; if it does not, authorize treg again in the client (Claude Code: `/mcp`, then "
+            "Authenticate; Codex: `codex mcp login treg`; Cursor/opencode: follow the client's sign-in "
+            "prompt). CLI login does not change this connection.")
+
+
+# kind -> (the challenge's ASCII error_description, the body's error_description, the body's hint)
+_DEAD = {
+    _DEAD_OAUTH: ("the OAuth access token is expired or revoked",
+                  "the OAuth access token is expired or revoked: refresh the grant, or re-authorize "
+                  "at {authorize}",
+                  _dead_oauth_hint),
+    _DEAD_STATIC: ("the saved key is invalid, expired or revoked",
+                   "the key saved in this MCP client's config is invalid, expired or revoked: "
+                   "authorize with OAuth at {authorize}, or replace the key",
+                   lambda: _dead_mcp_key_problem()["hint"]),
+}
+
+
 class RequireAuthForProtectedTools:
     """Answer 401 with `WWW-Authenticate` for any uncredentialed MCP request — eager, not lazy.
 
@@ -6685,11 +6712,11 @@ class RequireAuthForProtectedTools:
         # An incomplete request ended by a real disconnect has nothing useful to authenticate, and
         # challenging it would try to write to a socket that is already gone. Let the transport see
         # the exact request/disconnect sequence instead.
-        verdict = self._auth_verdict(scope, body) if body_complete else None
+        verdict = await self._auth_verdict(scope, body) if body_complete else None
         if isinstance(verdict, tuple):
             return await self._insufficient_scope(scope, receive, send, verdict[1])
         if verdict is not None:
-            return await self._challenge(scope, receive, send, invalid=(verdict == "invalid"))
+            return await self._challenge(scope, receive, send, verdict)
 
         # The body was consumed to inspect it, so replay the messages we actually received. Once
         # those are exhausted, delegate to the original receive() — only the ASGI server knows when
@@ -6719,16 +6746,16 @@ class RequireAuthForProtectedTools:
 
     async def _refuse_non_post(self, scope, receive, send) -> None:
         """Challenge like a POST, else 405: the stateless transport has no GET stream or session."""
-        verdict = self._token_verdict(scope)
+        verdict = await self._token_verdict(scope)
         if verdict is not None:
-            return await self._challenge(scope, receive, send, invalid=(verdict == "invalid"))
+            return await self._challenge(scope, receive, send, verdict)
         await JSONResponse({
             "error": "method_not_allowed",
             "error_description": "this MCP server accepts only POST; send JSON-RPC as a POST",
         }, status_code=405, headers={"Allow": "POST"})(scope, receive, send)
 
-    def _auth_verdict(self, scope, body: bytes) -> str | tuple[str, str] | None:
-        """None = pass through. "missing" = no credential. "invalid" = a DEAD access token.
+    async def _auth_verdict(self, scope, body: bytes) -> str | tuple[str, str] | None:
+        """None = pass through. "missing" = no credential. A `_DEAD` kind = a dead credential.
 
         **Eager, not lazy.** Every treg tool needs auth, so there is nothing to browse anonymously —
         and the MCP spec's canonical flow has the client's FIRST request (the `initialize` handshake)
@@ -6744,9 +6771,8 @@ class RequireAuthForProtectedTools:
         `error="invalid_token"`, and THAT is the signal on which the client silently runs its refresh
         grant — rather than giving up with "requires re-authorization".
 
-        Only tokens that CLAIM to be our OAuth access tokens are judged here
-        (`looks_like_access_token`); a per-org or identity token is the API's to validate downstream,
-        and those callers (Codex with an env var) are not OAuth clients and cannot refresh anyway.
+        A dead saved key gets the same 401: a client that sees it asks the person to authorize,
+        instead of showing Connected while every tool answers "not signed in" (`_token_verdict`).
         """
         try:
             rpc = json.loads(body or b"{}")
@@ -6760,7 +6786,7 @@ class RequireAuthForProtectedTools:
         # (initialize, tools/list, tools/call, prompts/*, resources/*) needs a credential.
         if not isinstance(method, str) or method.startswith("notifications/") or method == "ping":
             return None
-        verdict = self._token_verdict(scope)
+        verdict = await self._token_verdict(scope, read=method == "tools/call")
         if method == "tools/call":
             started = time.monotonic()
             params = rpc.get("params")
@@ -6796,30 +6822,43 @@ class RequireAuthForProtectedTools:
         wanted = held | {needed} if needed else held
         return ("insufficient", " ".join(s for s in mcp_oauth.BASE_SCOPES if s in wanted))
 
-    def _token_verdict(self, scope) -> str | None:
-        """None = a credential to pass on. "missing" = none. "invalid" = a DEAD access token."""
-        token = ""
-        for k, v in scope.get("headers", []):
-            if k.lower() == b"authorization" and v.strip():
-                token = v.decode("latin-1").strip()
-                token = token[7:].strip() if token.lower().startswith("bearer ") else token
-                break
+    async def _token_verdict(self, scope, *, read: bool = False) -> str | None:
+        """None = a credential to pass on. "missing" = none. A `_DEAD` kind = a dead credential.
+
+        Signature and expiry are judged on every request. With `read` (a tool call) the grant or key
+        is also judged by the reads the tool itself makes (`callers.granted_team` for an OAuth access
+        token, `callers.member` for a saved key), so the two never disagree and the tool finds the
+        answer already kept; the handshake and `tools/list` stay free of the database. An answer
+        that cannot be read passes: the tool meets the same failure and answers it in its own words.
+        """
+        token = _bearer_from_scope(scope)
         if not token:
             return "missing"
         from .domain.identity import mcp_oauth, session
-        if mcp_oauth.looks_like_access_token(token):
-            if mcp_oauth.read_access_token_any(token) is None:
-                return "invalid"
-        # A static identity bearer written by `treg mcp install` (`payload.signature`). Once its
-        # secret rotates or it expires, every later call fails inside the tool with a 200, and the
-        # client shows "Connected" forever. Judge it as the API does downstream (bad signature, or an
-        # expired legacy key with no team pin), so a dead key is a 401 here too.
-        # Team keys (`treg_…`, DB-hashed, no dot) are not signed tokens and pass through untouched.
-        elif token.count(".") == 1 and session.read_identity_claims(token) is None:
-            return "invalid"
-        return None             # a live access token, or a per-org token the tool validates itself
+        try:
+            if mcp_oauth.looks_like_access_token(token):
+                claims = mcp_oauth.read_access_token_any(token)
+                if claims is None or (read and await callers.granted_team(claims) is None):
+                    return _DEAD_OAUTH
+                return None
+            claims = session.read_identity_claims(token)
+            if token.count(".") == 1 and claims is None:
+                return _DEAD_STATIC
+            if not read:
+                return None
+            team = (claims or {}).get("org") or ""
+            if claims is not None and not team:
+                return None     # an unpinned identity names no team; the tool asks which one
+            await callers.member(token, team)
+        except HTTPException as exc:
+            return _DEAD_STATIC if exc.status_code == 401 and exc.detail in _DEAD_KEY_DETAILS else None
+        except Exception as exc:
+            if answers_db_busy(exc):
+                return None
+            raise
+        return None
 
-    async def _challenge(self, scope, receive, send, *, invalid: bool = False) -> None:
+    async def _challenge(self, scope, receive, send, verdict: str) -> None:
         from .domain.identity import mcp_oauth
 
         base = get_settings().public_url.rstrip("/")
@@ -6827,16 +6866,16 @@ class RequireAuthForProtectedTools:
         # The spec SHOULDs a `scope` in the challenge so a client requests the right scopes up front,
         # least-privilege, without a second round-trip. These match scopes_supported in the metadata.
         oauth_scope = " ".join(mcp_oauth.BASE_SCOPES)
-        if invalid:
+        if verdict in _DEAD:
             # RFC 6750 §3.1: the expired/invalid-token challenge. `error="invalid_token"` is the
-            # machine-readable cue on which an OAuth client runs its refresh grant instead of
-            # bothering the human.
-            www = (f'Bearer error="invalid_token", error_description="the access token is expired or invalid", '
+            # machine-readable cue on which an OAuth client runs its refresh grant, or else asks the
+            # person to authorize again.
+            short, description, hint = _DEAD[verdict]
+            www = (f'Bearer error="invalid_token", error_description="{short}", '
                    f'scope="{oauth_scope}", resource_metadata="{meta}"')
-            payload = {"error": "invalid_token",
-                       "error_description": ("the access token is expired or invalid — refresh the "
-                                             "grant, or re-authorize at " + base + "/oauth/authorize"),
-                       "resource_metadata": meta}
+            payload = {"error": "invalid_token", "credential": verdict,
+                       "error_description": description.format(authorize=f"{base}/oauth/authorize"),
+                       "hint": hint(), "resource_metadata": meta}
         else:
             www = f'Bearer scope="{oauth_scope}", resource_metadata="{meta}"'
             payload = {"error": "unauthorized",

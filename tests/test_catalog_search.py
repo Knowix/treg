@@ -419,7 +419,8 @@ async def test_a_caller_past_the_judge_cap_gets_the_lexical_page(clients, monkey
         ("keyword:rate_limited", "rate_limited", 7, "agent@example.com")
 
 
-async def test_unresolved_mcp_callers_have_separate_judge_caps_by_address(clients, monkeypatch):
+async def test_unresolved_mcp_callers_have_separate_judge_caps_by_address(clients, monkeypatch,
+                                                                          tool_judges_the_bearer):
     _v2(monkeypatch, search_judge_max_per_caller_hour=1, client_ip_header="x-test-client-ip")
     monkeypatch.setattr(judge_infra, "judge", _fake_v2({JOB: 0.92}))
     results = []
@@ -442,7 +443,7 @@ async def test_unresolved_mcp_callers_have_separate_judge_caps_by_address(client
     assert all(row.org_id is None and row.user_email is None for row in logs)
 
 
-async def test_unresolved_mcp_missing_address_shares_fallback_bucket(clients, monkeypatch):
+async def test_unresolved_mcp_missing_address_shares_fallback_bucket(clients, monkeypatch, tool_judges_the_bearer):
     _v2(monkeypatch, search_judge_max_per_caller_hour=1, client_ip_header="x-test-client-ip")
     monkeypatch.setattr(judge_infra, "judge", _fake_v2({JOB: 0.92}))
     async with mcp_session(clients) as c:

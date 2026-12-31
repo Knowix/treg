@@ -150,7 +150,7 @@ async def test_argument_refusals(clients, posthog_events, path, arguments, failu
     assert private not in payload and PRIVATE_ID not in payload and "secret-field" not in payload
 
 
-async def test_unknown_argument_names_are_bounded_and_omit_non_names(posthog_events):
+async def test_unknown_argument_names_are_bounded_and_omit_non_names(posthog_events, tool_judges_the_bearer):
     token = "opaque-test-token"
     names = ["", " \x00", " \tbo\ndéy2 ", "a" * 80, "a@example.test", "a sentence",
              "sk-test-value", *(f"z{i}" for i in range(9, -1, -1))]
@@ -301,7 +301,7 @@ def _assert_dead_key(problem):
     ("task_status", {"call_id": CALL_ID}),
     ("resources_list", {}),
 ])
-async def test_dead_key_stops_team_tools_in_text_and_structured_content(clients, tool, args):
+async def test_dead_key_stops_team_tools_in_text_and_structured_content(clients, tool, args, tool_judges_the_bearer):
     async with paired_mcp_session() as client:
         reply = await _rpc(client, "tools/call", {"name": tool, "arguments": args}, "dead-token", path="/mcp/")
     result = reply.json()["result"]
@@ -327,7 +327,8 @@ async def _refusal_on_wire(client, token, tool, args):
 
 @pytest.mark.parametrize("kind", ["default", "additional"])
 @pytest.mark.parametrize("detail", ["disabled key", "revoked key"])
-async def test_key_refusals_keep_the_cause_and_repair_on_the_wire(clients, posthog_events, kind, detail):
+async def test_key_refusals_keep_the_cause_and_repair_on_the_wire(clients, posthog_events, kind, detail,
+                                                                  tool_judges_the_bearer):
     keys = f"/orgs/{(await _team(clients))['org_id']}/api-keys"
     if kind == "default":
         token = clients.headers["X-Treg-Token"]
@@ -488,7 +489,7 @@ async def test_media_forward_refusal_has_the_catalog_id(clients, posthog_events)
     assert event["properties"]["variant"] == "free" and not await posthog_events()
 
 
-async def test_media_preflight_and_sdk_validation(clients, posthog_events):
+async def test_media_preflight_and_sdk_validation(clients, posthog_events, tool_judges_the_bearer):
     async def media(token, endpoint_id):
         return await mcp._call_media_impl(endpoint_id, body={}, headers=None, idempotency_key=None,
                                           ctx=_context(token))
@@ -863,7 +864,8 @@ def _assert_result_state(p, *, failure=None, status=None, stored=None, routed=No
     assert p["stored"] is stored and p["routed"] is routed and p["unavailable_reason"] == reason
 
 
-async def test_call_result_list_and_page_outcomes(clients, shadow, posthog_events, monkeypatch):
+async def test_call_result_list_and_page_outcomes(clients, shadow, posthog_events, monkeypatch,
+                                                  tool_judges_the_bearer):
     team = await _team(clients)
     row = await _large_call(clients, monkeypatch)
     call_id = row["call_ref"]
@@ -1008,7 +1010,8 @@ async def test_capture_failure_keeps_preflight_response(monkeypatch, posthog_eve
     assert await mcp._call_impl(READ_ID) == mcp._need_token()
 
 
-async def test_enabled_analytics_adds_no_queries_or_internal_requests(clients, monkeypatch, posthog_events):
+async def test_enabled_analytics_adds_no_queries_or_internal_requests(clients, monkeypatch, posthog_events,
+                                                                      tool_judges_the_bearer):
     team = await _team(clients)
     token = session.make_identity(session.read_identity_claims(clients.headers["X-Treg-Token"])["uid"])
     pinned = clients.headers["X-Treg-Token"]

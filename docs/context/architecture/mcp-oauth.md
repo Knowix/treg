@@ -591,16 +591,25 @@ otherwise refused with 405 `Allow: POST`, since the stateless transport has no s
 stream. Protected-resource metadata is also served at the trailing-slash paths RFC 9728 derives from
 `/mcp/` and `/mcp/v2/`, since some clients do not follow redirects during discovery.
 
-Two cases. **No credential**: the plain challenge. **A dead access token** (a bearer whose unverified
-`typ` claims to be treg's access token but fails `read_access_token`): 401 with
-`error="invalid_token"` (RFC 6750 §3.1), the code an OAuth client runs its refresh grant on. Access-token
-validation is stateless (HMAC + expiry), so the transport can afford it. A **dead signed identity
-bearer** (`payload.signature`, the static key `treg mcp install` saves into an agent's config) gets the
-same 401 when `read_identity_claims` rejects it (bad signature, or an expired legacy key with no team
-pin). It has no refresh grant, and before this it returned a 200 whose body said "not signed in", so
-the client showed Connected. Anything needing the database (a per-org token, a team key, or a revoked
-identity token, which fails on `tv`) still passes through for the tool to validate; judging those here
-would be a second authentication implementation. The
+Two cases. **No credential**: the plain challenge. **A dead credential**: 401 with
+`error="invalid_token"` (RFC 6750 §3.1), the code an OAuth client runs its refresh grant on, and on
+which a client holding a saved key asks the person to authorize. A dead credential answered with a
+200 whose tool result says "not signed in" leaves the client showing Connected. The body's
+`credential` names which kind died, with its own `hint`: `oauth_access_token` (refresh, or authorize
+again in the client) or `static_key` (the key saved in the MCP config; CLI login does not refresh it,
+so the hint is `_dead_mcp_key_problem`'s `treg mcp install --oauth` repair).
+
+Signature and expiry are judged on every request: an access token (unverified `typ` is treg's) that
+fails `read_access_token`, and a `payload.signature` bearer that fails `read_identity_claims` (a bad
+signature, an expired key, a browser session). On `tools/call` the transport also asks what the tool
+asks, through the same kept answers: `callers.granted_team` for an access token (tokens revoked by a
+`token_version` bump, a suspended user or team, a membership or team gone) and `callers.member` for a
+saved key (an unknown bearer, a revoked or rotated key, a deleted team); a 401 `invalid token` or
+`revoked key` is dead. `initialize` and `tools/list` stay free of the database, so a grant or key
+that dies in the database is first refused on the next tool call. Two refusals still reach the tool:
+a disabled key (an admin can enable it again, and its hint says how) and an unpinned identity token,
+which names no team for the transport to ask about. An answer that cannot be read (a saturated pool)
+passes too, and the tool answers it as it would have. The
 transport's DNS-rebinding host check (421) and Origin check (403) sit behind this middleware, so auth
 never masks them.
 
