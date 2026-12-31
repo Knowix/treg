@@ -21,6 +21,7 @@ settings and wait for sign-in.
 | `call_result` | List recent calls or read a stored response by call ID. |
 | `resources_list` | List durable provider resources the team created on treg's credentials, such as voices. |
 | `balance` | Check the team's prepaid balance and holds. |
+| `estimate_job` | Quote a planned list of calls against the balance before a batch. It reserves nothing. |
 | `my_tools` | List the tools and connections the team registered. |
 | `catalog_request` | Request a capability the catalog lacks, **once the user agrees**. |
 | `feedback` | Send a problem report or suggestion to treg **only when the user asks**. |

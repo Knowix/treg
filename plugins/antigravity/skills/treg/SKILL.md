@@ -24,6 +24,7 @@ provider call, run `catalog_get` with `endpoint_id: "treg.web.search"`.
 | `task_status` | check or wait for an async task by its submission's call ID |
 | `call_result` | read a past call's result by `call_id`, or list recent calls |
 | `balance` | check the team's prepaid balance and holds |
+| `estimate_job` | quote a planned list of calls against the balance before a batch; it reserves nothing |
 | `my_tools` | list your own tools registered by your team |
 | `resources_list` | list durable provider resources your team created, such as voices |
 | `catalog_request` | request a tool the catalog lacks, **once the user agrees** |
