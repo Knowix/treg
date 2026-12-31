@@ -76,6 +76,8 @@ MICRO_PER_USD = 1_000_000
 # and "$5000" is one keystroke, and a card that big is likelier a mistake or a stolen number than a
 # customer. Raise it deliberately when someone asks.
 TOPUP_MAX_USD = 2_000
+# Stripe's minimum life for a Checkout session.
+TOPUP_LINK_TTL_S = 30 * 60
 # The monthly cap is the team's own limit on its automatic top-ups, so treg sets no business ceiling on
 # it. This bound only keeps the micro-USD value exact in a float and inside the BIGINT column.
 AUTOTOPUP_MONTHLY_CAP_MAX_USD = 1_000_000_000
@@ -624,7 +626,7 @@ async def _pm_and_fingerprint(pi_id: str) -> tuple[str | None, str | None]:
 
 async def create_topup_checkout(
     db: AsyncSession, org: Org, amount_usd, *, return_base: str = "", email: str = "",
-    entry_surface: str = "", checkout_source: str = "",
+    entry_surface: str = "", checkout_source: str = "", expires_at: int | None = None,
 ) -> dict:
     """Start a hosted Checkout for a one-off top-up and return `{url, session_id, amount_micro}`.
 
@@ -651,6 +653,8 @@ async def create_topup_checkout(
 
     Currency is pinned to USD explicitly — the Stripe account's own default is AUD, and inheriting it
     would charge a number the ledger would then credit as dollars.
+
+    `expires_at` (Unix seconds) closes the page early; unset, Stripe's own 24 hours apply.
     """
     attribution = {"entry_surface": analytics.funnel_surface(entry_surface),
                    "checkout_source": analytics.funnel_surface(checkout_source)}
@@ -707,6 +711,7 @@ async def create_topup_checkout(
         integration_identifier=INTEGRATION_ID,
         success_url=f"{base}/app?topup=success#billing",
         cancel_url=f"{base}/app?topup=cancelled#billing",
+        **({"expires_at": expires_at} if expires_at is not None else {}),
     )
     return {"url": session["url"], "session_id": session["id"],
             "amount_micro": amount_micro, "amount_usd": amount}
@@ -2322,7 +2327,7 @@ async def get_billing_state(org_id: int) -> dict:
 
 async def start_topup(
     org_id: int, amount_usd: float | None, *, return_base: str, email: str,
-    entry_surface: str = "", checkout_source: str = "",
+    entry_surface: str = "", checkout_source: str = "", expires_at: int | None = None,
 ) -> dict:
     async with _db.session_maker() as db:
         org = await _journey_org(db, org_id)
@@ -2330,7 +2335,8 @@ async def start_topup(
         try:
             out = await create_topup_checkout(
                 db, org, amount, return_base=return_base, email=email,
-                entry_surface=entry_surface, checkout_source=checkout_source)
+                entry_surface=entry_surface, checkout_source=checkout_source,
+                expires_at=expires_at)
         except BillingNotConfigured as e:
             raise BillingJourneyError("not_configured", str(e)) from e
         except TopupRejected as e:
@@ -2343,6 +2349,38 @@ async def start_topup(
                            "checkout_source": analytics.funnel_surface(checkout_source)},
                           groups={"team": org.slug})
         return out
+
+
+def topup_link_pack(asked: str, shortfall_micro: int) -> int | None:
+    """The preset pack, in whole dollars, that `X-Treg-Topup-Link: asked` names, or None for no link.
+    A plain yes takes the smallest preset that covers the shortfall and is at least the default
+    top-up, else the largest preset."""
+    presets = sorted(get_settings().topup_presets)
+    asked = asked.strip().lower()
+    if asked not in ("1", "true", "yes", "on"):
+        return next((pack for pack in presets if str(pack) == asked), None)
+    need_micro = max(shortfall_micro, usd_to_micro(get_settings().topup_default_usd))
+    covering = [pack for pack in presets if usd_to_micro(pack) >= need_micro] or presets[-1:]
+    return covering[0] if covering else None
+
+
+async def refusal_topup_link(org_id: int, asked: str, *, shortfall_micro: int, return_base: str,
+                             email: str) -> dict:
+    """The members a balance refusal gains when its caller asked for a Checkout link, or `{}`. The
+    refusal is already decided, so a failure here only leaves the link out. The caller checks that
+    this person may start a top-up."""
+    pack = topup_link_pack(asked, shortfall_micro)
+    if pack is None or not configured():
+        return {}
+    expires_at = int(time.time()) + TOPUP_LINK_TTL_S
+    try:
+        checkout = await start_topup(org_id, pack, return_base=return_base, email=email,
+                                     checkout_source="402_topup_link", expires_at=expires_at)
+    except Exception as e:  # noqa: BLE001 - the 402 stands with or without a link
+        log.warning("billing: no top-up link on a balance refusal for org %s: %s", org_id, e)
+        return {}
+    return {"checkout_url": checkout["url"], "checkout_amount_usd": checkout["amount_usd"],
+            "checkout_expires_at": datetime.fromtimestamp(expires_at, timezone.utc).isoformat()}
 
 
 async def configure_autotopup(

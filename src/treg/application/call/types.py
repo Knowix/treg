@@ -456,6 +456,8 @@ class CallOptions:
     run_max_cost: str | None = None
     max_age: str | None = None
     keep_reported_charge: str | None = None
+    # `X-Treg-Topup-Link`: a Checkout link on a balance refusal. Read by the HTTP adapter alone.
+    topup_link: str | None = None
     routed_async_wait_budget_s: float | None = None
     free_owned_poll_only: bool = False
 

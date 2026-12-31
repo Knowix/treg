@@ -17,6 +17,7 @@ from ..archive import MAX_AGE_HEADER
 from ..client_identity import _norm_client
 
 RawHeaders = Iterable[tuple[bytes, bytes]]
+TOPUP_LINK_HEADER = "x-treg-topup-link"
 _ROUTE_PREFIX = "x-treg-route-"
 _ROUTE_VARIANT = "x-treg-route"   # `call_variant.ROUTE_HEADER`: the route variant, `:pro` or `:flash` on the path
 
@@ -59,6 +60,7 @@ def split(raw: RawHeaders) -> tuple[tuple[tuple[bytes, bytes], ...], ClientInfo,
         run_max_cost=_first(pairs, RUN_MAX_COST_HEADER),
         max_age=_first(pairs, MAX_AGE_HEADER),
         keep_reported_charge=_first(pairs, KEEP_REPORTED_CHARGE_HEADER),
+        topup_link=_first(pairs, TOPUP_LINK_HEADER),
     )
     return tuple(relayed), client, options
 

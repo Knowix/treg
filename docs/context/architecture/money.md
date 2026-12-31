@@ -1798,6 +1798,18 @@ fields are read **before** the reservation transaction, whose rollback cannot be
 The MCP path scrubs the payment link from the body (ChatGPT digital-goods rule); the auto top-up line
 survives because it names a CLI command, not a URL.
 
+**A Checkout link on the 402, only when asked for.** `X-Treg-Topup-Link` on a metered call makes the
+402 `insufficient_balance` also carry `checkout_url`, `checkout_amount_usd` and
+`checkout_expires_at` (UTC), so an agent that can pay need not open the dashboard. `true` (`1`,
+`yes`, `on`) takes the smallest of `topup_presets` that covers the shortfall and is at least
+`topup_default_usd`, else the largest; a number takes exactly that preset; any other value makes no
+link. The caller must pass `_sees_billing`, the gate of `POST /billing/topup` and never for an end
+user's call. `routers.call._with_topup_link` adds it once the call is over and recorded: the call
+runtime makes no Checkout, no database connection waits on Stripe, and the link never enters a call
+record, which other members read. The session is `start_topup`'s, with `expires_at` 30 minutes out
+(Stripe's minimum) and `checkout_source` `402_topup_link`. A link is not credit: the webhook alone
+credits. A Stripe failure is logged and the plain 402 is returned.
+
 ### Refunds revoke unspent credit
 
 A refund is made in the Stripe dashboard; treg follows it. `charge.refunded` hands the charge's

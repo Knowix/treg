@@ -54,7 +54,8 @@ from .config import get_settings
 
 def funnel_surface(value: str) -> str:
     """Bound untrusted attribution to product surfaces; never forward URLs or input data."""
-    return value if isinstance(value, str) and value in {"arena", "leaderboard", "benchmark", "app", "site"} else "unknown"
+    surfaces = {"arena", "leaderboard", "benchmark", "app", "site", "402_topup_link"}
+    return value if isinstance(value, str) and value in surfaces else "unknown"
 
 
 _queue: list[dict] = []

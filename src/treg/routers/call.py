@@ -13,7 +13,7 @@ from starlette.requests import ClientDisconnect
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import call_variant
-from ..application import agent_payments, callers, daily_free
+from ..application import agent_payments, billing, callers, daily_free
 from ..application.call import reserve as call_reserve
 from ..application.call.access import catalog_endpoint_access as get_catalog_endpoint_access
 from ..application.call.access import MAX_ACCESS_ENDPOINTS
@@ -60,6 +60,7 @@ from ..infra import org_concurrency, org_traffic
 from ..models import Tool
 from . import call_request
 from .auth import _client_ip
+from .auth_helpers import trusted_public_base
 
 
 app = APIRouter()
@@ -549,6 +550,22 @@ def note_call_exit(request: Request, exc: CallEnded) -> None:
         request.state.call_failure_kind = exc.failure_kind
 
 
+async def _with_topup_link(request: Request, call_input: CallInput, ended: CallRefused,
+                           refusal: HTTPException) -> None:
+    """Adds the Checkout link an opted-in caller asked for to a balance refusal's body. Here and not
+    in the call runtime: the call is over and recorded, so the link is in this answer alone, never
+    in a call record a member without billing access can read."""
+    failure, asked = ended.failure, call_input.options.topup_link
+    if not asked or failure.kind != "insufficient_balance":
+        return
+    if not call_reserve._sees_billing(call_input.caller, ended.context.meta):
+        return
+    shortfall_micro = failure.detail["estimated_cost_micro"] - failure.detail["balance_micro"]
+    refusal.detail = {**failure.detail, **await billing.refusal_topup_link(
+        call_input.caller.org_id, asked, shortfall_micro=shortfall_micro,
+        return_base=trusted_public_base(request), email=call_input.caller.email)}
+
+
 async def run_call_input(request: Request, call_input: CallInput, *, finish) -> Response:
     """`run_call` for an HTTP request: `finish(request, result)` makes the response, and an exit
     without an answer, already recorded, becomes the exception its handler answers."""
@@ -567,6 +584,7 @@ async def run_call_input(request: Request, call_input: CallInput, *, finish) -> 
         failure = exc.failure
         if isinstance(failure, CallFailure):
             refusal = _translate_call_failure(failure, routed=exc.routed_tool)
+            await _with_topup_link(request, call_input, exc, refusal)
             if (call_input.sponsored is not None and call_input.client.name == "mcp"
                     and (context := exc.alternative_context())
                     and context.endpoint_id == call_input.raw_rest):
