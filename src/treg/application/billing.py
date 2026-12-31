@@ -2940,16 +2940,19 @@ async def cleanup_canceled_workos(org_id: int) -> dict:
             "connections_deleted": len(connections) if organization else 0}
 
 
-async def balance_of(db: AsyncSession, caller: Caller, *, limit: int = 20, offset: int = 0) -> dict:
+async def balance_of(db: AsyncSession, caller: Caller, *, limit: int = 20, offset: int = 0,
+                     refill: bool = True) -> dict:
     """The caller's team's prepaid balance, as `GET /orgs/{id}/balance` answers it: the funding
-    detail (credit blocks and ledger) only for admin+."""
+    detail (credit blocks and ledger) only for admin+. `refill=False` reads without the auto-top-up
+    check, for a reader that must not start a payment (`estimate_job`)."""
     detailed = role_at_least(caller.role, "admin")
     limit = max(1, min(limit, 200))
     offset = max(0, offset)
     balance = await call_allowance.spendable(db, caller.org_id)
     # An auto-top-up trigger point besides `reserve`. Fire-and-forget by contract (see billing.maybe_schedule_autotopup): it starts a background task at most, so no
     # Stripe latency lands in this response, and reading a balance can therefore never be slow.
-    maybe_schedule_autotopup(caller.org)
+    if refill:
+        maybe_schedule_autotopup(caller.org)
     blocks = await ledger.blocks_of(db, caller.org_id)
     holds = await ledger.open_holds_of(db, caller.org_id)
     entries = await ledger.entries_of(db, caller.org_id, limit=limit, offset=offset)

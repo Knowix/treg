@@ -214,6 +214,18 @@ responses on all four paths and checks that retired calls never reach a provider
   annotations from every listed tool's input and output schemas. Properties and definitions
   named `title`, literal JSON values and tool annotations survive. The SDK keeps the original
   schemas for validation.
+- `estimate_job` (scope `treg:read`, read-only) quotes a planned job of 1-50 `{endpoint_id,
+  planned_calls}` items for the caller's team, before anything runs. Each row is priced as
+  `catalog_search` quotes it (`cost_view`, `advertised_usd`, `_search_price_fields`), then corrected
+  by the team's own `endpoints_access` answer with its daily free offers, the lookup `catalog_search`
+  makes to mark `own_key`: a row the team's own key or a free public route serves costs the balance
+  nothing (an own key with the own-key fallback keeps the list price as its upper bound), and a row
+  nothing can serve is listed, not counted. A `:free` item counts the calls past what daily free
+  has left at the plain id's price. `covers` compares the balance with the estimate (a variable
+  row's list quote); `covers_max` with the stated upper bound, null when a row has none; the
+  balance is `billing.balance_of` read with `refill=False`, so an estimate starts no auto top-up.
+  If the access lookup fails or times out, rows keep the list price with `own_key` null and the
+  totals say they are incomplete. It reserves nothing and records no analytics event.
 - `call_result` (scope
   `treg:read`) is the recovery road for a call whose answer never reached the agent: the team's
   latest calls from `GET /calls`, or one call's stored answer from `GET /calls/{id}/result`, in
@@ -438,7 +450,7 @@ forward as `/call/` (`sponsored_forward.forward`). `task_status` calls
 `application.tasks.look` directly, sharing each lookup and `run_call` poll with
 `GET /tasks/{call_id}`. It passes the member, network `Origin`, `ClientInfo` and `CallOptions`
 from the MCP connection, including metadata and end user. The account, feedback and history tools
-(`balance`, `my_tools`, `resources_list`, `call_result`, `review`, `mark`, `feedback`,
+(`balance`, `estimate_job`, `my_tools`, `resources_list`, `call_result`, `review`, `mark`, `feedback`,
 `catalog_request`, `hub_mine`, `hub_create`, `hub_update`) call the functions their HTTP routes
 call, as the member the credential proves (`_member`, `require_member` without a request), and
 answer that route's refusals with their bodies. `catalog_get` and the team `catalog_search`
@@ -723,7 +735,8 @@ an empty team.
 ### Scopes are what was consented, and every tool call is held to them
 
 `treg:catalog` (search, read prices, feedback), `treg:call` (spend the balance, use the team's keys,
-publish hub tools) and `treg:read` (balance, the team's own tools, its provider resources) are the
+publish hub tools) and `treg:read` (balance, job estimates, the team's own tools, its provider
+resources) are the
 permission scopes. `mcp_oauth.granted_mcp_scope` records the supported scopes a client asked for;
 a request naming none of them is a request for all three, which is what clients that omit `scope`
 expect. The consent page lists only the granted lines, and the token response returns the granted

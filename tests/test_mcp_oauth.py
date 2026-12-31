@@ -1651,11 +1651,22 @@ async def test_a_catalog_only_grant_cannot_spend_or_read_the_team(clients):
         for name, args in (("call", {"endpoint_id": "exa.search", "params": {"query": "x"}}),
                            ("call_media", {"endpoint_id": "exa.search"}),
                            ("balance", {}), ("my_tools", {}), ("resources_list", {}),
-                           ("call_result", {})):
+                           ("call_result", {}),
+                           ("estimate_job", {"items": [{"endpoint_id": "exa.search", "planned_calls": 1}]})):
             out = await _call_tool(c, name, args, token=access)
             assert out.get("error") == "insufficient_scope", (name, out)
         searched = await _call_tool(c, "catalog_search", {"query": "web search"}, token=access)
     assert searched.get("error") != "insufficient_scope", searched
+
+
+async def test_a_read_only_grant_can_estimate_a_job_but_not_call(clients):
+    access, _ = await _grant(clients, "read-only@superdesign.dev", scope="treg:read")
+    plan = {"items": [{"endpoint_id": "hunter.people.email.find", "planned_calls": 2}]}
+    async with mcp_session(clients) as c:
+        estimated = await _call_tool(c, "estimate_job", plan, token=access)
+        called = await _call_tool(c, "call", {"endpoint_id": "exa.search", "params": {"query": "x"}}, token=access)
+    assert estimated["items"][0]["planned_calls"] == 2 and "covers" in estimated, estimated
+    assert called.get("error") == "insufficient_scope", called
 
 
 async def test_a_grant_that_names_no_scope_keeps_the_whole_access(clients):

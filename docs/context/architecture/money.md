@@ -1697,7 +1697,8 @@ low balance produces ONE charge.
 The call path asks for a refill after a reserve commits and after a refused one. Only for a team
 with auto top-up on, the committed path reloads the Org on its own session once the money lease is
 released and hands it to `maybe_schedule_autotopup`; a team without it pays no read, and a failed
-read is logged without failing the call.
+read is logged without failing the call. Reading the balance (`billing.balance_of`) asks too, except
+with `refill=False`: the MCP `estimate_job` reads that way, so an estimate never starts a payment.
 
 - The threshold is compared with the team's money no call has spent yet (`billing._refill_balance`,
   `allowance.unspent`): the balance with the allowance hold and every open call hold added back,

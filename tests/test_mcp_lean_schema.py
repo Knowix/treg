@@ -36,7 +36,7 @@ async def test_list_strips_schema_titles_and_respects_visibility(monkeypatch, pa
     async with paired_mcp_session() as client:
         reply = await _rpc(client, "tools/list", token="opaque-test-token", path=path, extra_headers=headers)
     tools = {t["name"]: t for t in reply.json()["result"]["tools"]}
-    assert len(tools) == (16 if hub else 11 if openai else 13)
+    assert len(tools) == (17 if hub else 12 if openai else 14)
     assert tools.keys() & {"review", "mark"} == (set() if openai else {"review", "mark"})
     assert tools.keys() & mcp._HUB_TOOL_NAMES == (mcp._HUB_TOOL_NAMES if hub else set())
     call = tools["call"]
@@ -109,6 +109,7 @@ async def test_stripped_schemas_validate_real_team_requests_and_replies(clients,
         "call_media": {"endpoint_id": "echo/items", "body": {}},
         "resources_list": {}, "call_result": {}, "task_status": {"call_id": "missing"},
         "balance": {}, "my_tools": {},
+        "estimate_job": {"items": [{"endpoint_id": "exa.web.search.deep", "planned_calls": 2}]},
     }
     async with paired_mcp_session() as client:
         listed = await _rpc(client, "tools/list", token=token, path="/mcp/")

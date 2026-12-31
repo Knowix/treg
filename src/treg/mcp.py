@@ -59,7 +59,9 @@ from itertools import takewhile
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Annotated, Any, Literal, NamedTuple, TypedDict, get_type_hints
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictFloat, TypeAdapter, ValidationError, WithJsonSchema
+from pydantic import (
+    BaseModel, BeforeValidator, ConfigDict, Field, StrictFloat, StrictInt, TypeAdapter, ValidationError, WithJsonSchema,
+)
 from pydantic_core import PydanticSerializationError, to_json
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 
@@ -499,7 +501,7 @@ _V1_TOOL_SCOPES = {
     "call": "treg:call", "call_media": "treg:call", "hub_create": "treg:call", "hub_update": "treg:call",
     "task_status": "treg:call",
     "balance": "treg:read", "my_tools": "treg:read", "resources_list": "treg:read", "hub_mine": "treg:read",
-    "call_result": "treg:read",
+    "call_result": "treg:read", "estimate_job": "treg:read",
 }
 
 
@@ -1265,6 +1267,82 @@ class MyToolsOut(TypedDict, total=False):
     identity: str | None
     count: int | None
     tools: list[TeamTool] | None
+    error: str | None
+    detail: str | None
+    teams: list[str] | None
+    hint: str | None
+
+
+ESTIMATE_MAX_ITEMS = 50          # one `endpoints_access` lookup answers at most this many ids
+ESTIMATE_MAX_CALLS = 1_000_000   # per item
+
+
+class EstimateItemIn(BaseModel):
+    """One planned line of a job. Unknown keys are refused, so a misspelled `planned_calls` is not
+    read as a missing count."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    endpoint_id: str = Field(min_length=1, max_length=300,
+                             description="A catalog endpoint id, as catalog_search returns it; `<id>:free` "
+                                         "plans its daily free calls.")
+    planned_calls: StrictInt = Field(ge=1, le=ESTIMATE_MAX_CALLS,
+                                     description=f"How many calls the job makes (1-{ESTIMATE_MAX_CALLS:,}).")
+
+
+PricingKind = Literal["fixed", "variable", "free", "unknown"]
+
+
+class EstimateRow(TypedDict, total=False):
+    endpoint_id: str | None
+    planned_calls: int | None
+    pricing_kind: PricingKind | None
+    usd_per_call: float | None        # the list quote, as catalog_search's usd_per_call
+    usd_range: list[float] | None     # per call, when the catalog states a span
+    cost: dict[str, Any] | None       # the price and its unit (`catalog_store.quote_cost`)
+    subtotal_usd: float | None        # the planning figure for this row on the team's balance
+    subtotal_micro: int | None
+    subtotal_min_usd: float | None
+    subtotal_min_micro: int | None
+    subtotal_max_usd: float | None    # null when the catalog states no upper bound
+    subtotal_max_micro: int | None
+    charged_to_balance: bool | None   # false when the team's own key or a free route serves it
+    runnable: bool | None             # false when nothing can serve it for this team; null when unchecked
+    own_key: bool | None              # null when the team's access could not be read
+    own_key_fallback: bool | None
+    has_free_variant: bool | None
+    daily_free: dict[str, Any] | None  # {left, limit, sponsored_by, call_max_usd, unavailable_until}
+    note: str | None
+
+
+class EstimateTotals(TypedDict, total=False):
+    estimate_usd: float | None
+    estimate_micro: int | None
+    min_usd: float | None
+    min_micro: int | None
+    max_usd: float | None             # null when any priced row has no upper bound
+    max_micro: int | None
+    complete: bool | None             # false when any row is unknown, unbounded or unchecked
+    unknown_endpoints: list[str] | None
+    variable_endpoints: list[str] | None
+    not_runnable_endpoints: list[str] | None
+
+
+class EstimateJobOut(TypedDict, total=False):
+    team: str | None
+    team_name: str | None
+    identity: str | None
+    items: list[EstimateRow] | None
+    totals: EstimateTotals | None
+    balance_usd: float | None
+    balance_micro: int | None
+    holds_micro: int | None
+    covers: bool | None               # the balance covers totals.estimate
+    shortfall_usd: float | None
+    shortfall_micro: int | None
+    covers_max: bool | None           # the balance covers totals.max; null when there is no max
+    covers_note: str | None
+    daily_free_note: str | None
     error: str | None
     detail: str | None
     teams: list[str] | None
@@ -6564,6 +6642,313 @@ async def my_tools(ctx: Context) -> MyToolsOut:
         usage.count = out["count"]
         usage.outcome = "ok"
         return out
+
+
+@dataclass(frozen=True)
+class _Charge:
+    """What one estimate row may take from the balance, in micro-USD: the planning figure and the
+    bounds. None is "no figure treg can state"."""
+    estimate: int | None
+    low: int | None
+    high: int | None
+
+
+_FREE_CHARGE = _Charge(0, 0, 0)
+_OFFER_KEYS = ("left", "limit", "sponsored_by", "call_max_usd", "unavailable_until")
+
+
+def _usd_of(micro: int | None) -> float | None:
+    return None if micro is None else round(micro / 1_000_000, 6)
+
+
+def _micro_of(usd: float, calls: int) -> int:
+    return round(usd * calls * 1_000_000)
+
+
+def _estimate_endpoint(cat: catalog_store.Catalog, endpoint_id: str) -> dict | None:
+    base, _ = call_variant.read(endpoint_id)
+    ep = cat.by_id.get(base) if _plain_id(base) else None
+    return None if ep is None or ep.get("kind") == "hub" else ep
+
+
+def _list_charge(cat: catalog_store.Catalog, ep: dict, calls: int) -> tuple[EstimateRow, _Charge, list[str]]:
+    """The row's list price on treg's key for `calls` calls, priced as catalog_search quotes it."""
+    cost = cat.cost_view(ep.get("cost"), ep.get("provider")) or {}
+    usd = cat.advertised_usd(cost)
+    fields = _search_price_fields(ep, cost)
+    span = fields.get("usd_range")
+    notes: list[str] = []
+    row: EstimateRow = {"usd_per_call": usd}
+    if span:
+        row["usd_range"] = span
+    if quote := catalog_store.quote_cost(cost):
+        row["cost"] = {key: value for key, value in quote.items() if value is not None and key != "usd"}
+    if fields.get("price_varies"):
+        row["pricing_kind"] = "variable"
+        if span:
+            low, high = _micro_of(span[0], calls), _micro_of(span[1], calls)
+            charge = _Charge(_micro_of(usd, calls) if usd is not None else high, low, high)
+            notes.append("The price varies within usd_range per call; subtotal uses the list quote "
+                         "(the top of the range when there is none).")
+        else:
+            charge = _Charge(_micro_of(usd, calls) if usd is not None else None, None, None)
+            notes.append("The price varies (per result, usage or provider) with no stated upper bound; "
+                         "subtotal is the list quote times planned_calls. Cap each call with max_cost_usd.")
+    elif cost.get("type") == "free" or usd == 0:
+        row["pricing_kind"], row["usd_per_call"] = "free", 0.0
+        charge = _FREE_CHARGE
+    elif usd is not None:
+        row["pricing_kind"] = "fixed"
+        charge = _Charge(*(_micro_of(usd, calls),) * 3)
+    else:
+        row["pricing_kind"] = "unknown"
+        charge = _Charge(None, None, None)
+        notes.append("treg has no USD price on file for this tool.")
+    return row, charge, notes
+
+
+def _estimate_row(cat: catalog_store.Catalog, endpoint_id: str, calls: int, *, access: dict | None,
+                  offer: dict | None, looked_up: bool) -> tuple[EstimateRow, _Charge | None]:
+    """One planned line, priced for the caller's team. `access` is the team's
+    `/catalog/endpoints/access` answer for the row (None when it could not be read), `offer` its
+    daily free offer, `looked_up` whether the offers came from that lookup. The charge is None for
+    a row that is not counted: nothing can serve it for this team."""
+    row: EstimateRow = {"endpoint_id": endpoint_id, "planned_calls": calls}
+    ep = _estimate_endpoint(cat, endpoint_id)
+    if ep is None:
+        base, _ = call_variant.read(endpoint_id)
+        near = catalog_store.near_ids(base, cat, keep=_catalog_recovery_visible) if _plain_id(base) else []
+        row.update(pricing_kind="unknown", usd_per_call=None, subtotal_usd=None, subtotal_micro=None,
+                   subtotal_min_usd=None, subtotal_max_usd=None, charged_to_balance=None, runnable=None,
+                   own_key=None, has_free_variant=None,
+                   note=(f"Not a catalog endpoint id. Did you mean {', '.join(near)}?" if near else
+                         'Not a catalog endpoint id: catalog_search(query="<what you want to do>") finds one.'))
+        return row, _Charge(None, None, None)
+    _, variant = call_variant.read(endpoint_id)
+    notes: list[str] = []
+    free_calls = 0
+    if offer is not None and daily_free.available_now(offer):
+        left = offer.get("left")
+        free_calls = calls if not isinstance(left, int) else min(calls, left)
+    if variant == call_variant.SPONSORED:
+        if offer is None:
+            notes.append(f"{ep['id']} has no daily free calls for this team: :free calls are refused. "
+                         "The plan is priced as the plain id.")
+        elif free_calls < calls:
+            notes.append(f"Daily free covers {free_calls} of these calls today; :free refuses the rest. "
+                         f"The other {calls - free_calls} are priced as the plain id.")
+        elif not isinstance(offer.get("left"), int):
+            notes.append("Daily free covers these calls while any are left today; the count left is not known.")
+    paid_calls = calls - free_calls if variant == call_variant.SPONSORED else calls
+    priced, charge, price_notes = _list_charge(cat, ep, paid_calls) if paid_calls else (
+        _list_charge(cat, ep, calls)[0], _FREE_CHARGE, [])
+    row.update(priced)
+    all_free = variant == call_variant.SPONSORED and not paid_calls
+    if all_free:
+        row.pop("usd_range", None)
+        row.update(pricing_kind="free", usd_per_call=0.0)
+    notes += price_notes
+    row["has_free_variant"] = offer is not None
+    row["daily_free"] = {key: offer[key] for key in _OFFER_KEYS if key in offer} if offer is not None else None
+    if offer is not None and not looked_up:
+        notes.append("The team's daily free numbers could not be read.")
+    if variant != call_variant.SPONSORED and offer is not None and daily_free.available_now(offer):
+        notes.append(f'"{ep["id"]}:free" makes a few calls a day at no cost.')
+    if oauth_providers.is_paused(ep.get("provider")):
+        row.update(runnable=False, charged_to_balance=False, own_key=None)
+        notes.append(oauth_providers.paused_message(ep["provider"]))
+        row["note"] = " ".join(notes)
+        return _with_subtotals(row, None)
+    if ep.get("status"):
+        notes.append(f"Marked {ep['status']}" + (f": use {ep['superseded_by']}." if ep.get("superseded_by") else "."))
+    tier = (access or {}).get("tier")
+    own = access is not None and (tier in ("tool", "credential")
+                                  or (tier == "routed" and access.get("own_key") is True))
+    row["own_key"] = own if access is not None else None
+    row["own_key_fallback"] = bool(access.get("fallback")) if access is not None else None
+    if all_free:
+        row.update(runnable=True, charged_to_balance=False)
+    elif access is None:
+        row.update(runnable=None, charged_to_balance=row["pricing_kind"] != "free")
+    elif tier in ("none", "restricted"):
+        row.update(runnable=False, charged_to_balance=False)
+        notes.append("Nothing can serve this tool for your team (no key of yours, and treg's key does not "
+                     "serve it or the team's rules refuse it); it is not counted.")
+        charge = None
+    elif own and not access.get("metered"):
+        row.update(runnable=True, charged_to_balance=False)
+        if access.get("fallback"):
+            notes.append("Your team's own key serves it, unmetered. If that key fails, treg retries once on its "
+                          "key at the list price, so the upper bound keeps that price.")
+            charge = _Charge(0, 0, charge.high)
+        else:
+            notes.append("Your team's own key serves it: your provider bills you, treg does not.")
+            charge = _FREE_CHARGE
+    elif not access.get("metered"):
+        row.update(runnable=True, charged_to_balance=False)
+        if tier == "anonymous":
+            row.pop("usd_range", None)
+            row.update(pricing_kind="free", usd_per_call=0.0)
+            notes.append("A verified public route serves it with no provider key, at no charge.")
+        charge = _FREE_CHARGE
+    else:
+        row.update(runnable=True, charged_to_balance=True)
+        if own:
+            notes.append("Your team's own key serves some providers of this job; treg's key, at the list "
+                         "price, may serve the rest.")
+    if notes:
+        row["note"] = " ".join(notes)
+    return _with_subtotals(row, charge)
+
+
+def _with_subtotals(row: EstimateRow, charge: _Charge | None) -> tuple[EstimateRow, _Charge | None]:
+    figures = charge or _Charge(None, None, None)
+    row.update(subtotal_usd=_usd_of(figures.estimate), subtotal_micro=figures.estimate,
+               subtotal_min_usd=_usd_of(figures.low), subtotal_min_micro=figures.low,
+               subtotal_max_usd=_usd_of(figures.high), subtotal_max_micro=figures.high)
+    return row, charge
+
+
+def _estimate_totals(rows: list[tuple[EstimateRow, _Charge | None]], *, checked: bool) -> EstimateTotals:
+    counted = [charge for _, charge in rows if charge is not None]
+    estimate = sum(charge.estimate or 0 for charge in counted)
+    low = sum(charge.low or 0 for charge in counted)
+    high = None if any(charge.high is None for charge in counted) else sum(charge.high or 0 for charge in counted)
+    unknown = [row["endpoint_id"] for row, charge in rows if charge is not None and charge.estimate is None]
+    return {
+        "estimate_usd": _usd_of(estimate), "estimate_micro": estimate,
+        "min_usd": _usd_of(low), "min_micro": low,
+        "max_usd": _usd_of(high), "max_micro": high,
+        "complete": checked and high is not None and not unknown,
+        "unknown_endpoints": unknown,
+        "variable_endpoints": [row["endpoint_id"] for row, _ in rows if row.get("pricing_kind") == "variable"],
+        "not_runnable_endpoints": [row["endpoint_id"] for row, _ in rows if row.get("runnable") is False],
+    }
+
+
+def _covers_note(totals: EstimateTotals, balance: int, *, checked: bool) -> str:
+    notes = []
+    if unknown := totals["unknown_endpoints"]:
+        notes.append(f"No price treg can quote for {', '.join(unknown)}: covers counts only the priced rows.")
+    if totals["max_micro"] is None and totals["variable_endpoints"]:
+        notes.append("A variable row has no stated upper bound: the real charge can exceed the estimate.")
+    elif totals["max_micro"] is not None and totals["max_micro"] > balance >= totals["estimate_micro"]:
+        notes.append(f"The balance covers the estimate but not the upper bound (${_usd_of(totals['max_micro']):g}): "
+                     f"up to ${_usd_of(totals['max_micro'] - balance):g} more may be needed.")
+    if blocked := totals["not_runnable_endpoints"]:
+        notes.append(f"{', '.join(blocked)} cannot run for this team and is not counted.")
+    if not checked:
+        notes.append("The team's own keys and daily free calls could not be read: rows are priced at treg's "
+                     "list price.")
+    if not notes:
+        notes.append("Every row has a stated price, so the estimate is the most the job takes from the balance."
+                     if totals["complete"] else "")
+    return " ".join(note for note in notes if note) + (
+        " An estimate reserves nothing: each call is held and charged when it runs.")
+
+
+async def _estimate_access(grant: _Grant, slug: str | None, ctx: Context,
+                           endpoint_ids: list[str]) -> dict | None:
+    """The team's `/catalog/endpoints/access` answer with its daily free offers, as catalog_search
+    reads it, within `ACCESS_LOOKUP_TIMEOUT_S`; None when it could not be read."""
+    if not endpoint_ids:
+        return {"results": {}}
+    from .routers.call import endpoints_access
+    from .routers.sponsored import callers_of
+
+    reader = CatalogReader(token=grant.credential, org=slug or "", end_user=False,
+                           tagged=any(value.strip() for value in _inbound_meta(ctx).values()))
+    try:
+        async with asyncio.timeout(ACCESS_LOOKUP_TIMEOUT_S):
+            async with session_maker() as db:
+                caller = await require_member(None, reader.credential, reader.org, "", db)
+                return await endpoints_access(endpoint_ids, caller, reader, db, callers_of(_app()), offers=True)
+    except HTTPException:
+        return None
+    except Exception as exc:
+        if answers_db_busy(exc):
+            analytics.capture_fault(exc, component="db_pool")
+        elif not isinstance(exc, TimeoutError):
+            logging.getLogger("treg.mcp").warning("estimate access unavailable", exc_info=True)
+        return None
+
+
+@mcp.tool(
+    description=(
+        "Estimate a planned job before running it: per endpoint, the quoted cost of planned_calls, whether "
+        "the team's own key or a :free variant serves it, the total, and whether the team's balance covers "
+        "it (shortfall when not). Reads only: nothing is reserved or charged. pricing_kind is fixed, "
+        "variable (subtotal is the list quote, with min/max when the catalog states a range), free or "
+        "unknown (not counted; read covers_note). Pass `<id>:free` to plan daily free calls."
+    ),
+    annotations=_READS,
+    structured_output=True,
+)
+async def estimate_job(
+    items: Annotated[list[EstimateItemIn], Field(
+        min_length=1, max_length=ESTIMATE_MAX_ITEMS,
+        description=f"The planned calls, 1-{ESTIMATE_MAX_ITEMS} items of {{endpoint_id, planned_calls}}.")],
+    ctx: Context,
+) -> EstimateJobOut:
+    return await _estimate_job_impl(items, ctx)
+
+
+@_db_tool
+async def _estimate_job_impl(items: list[EstimateItemIn], ctx: Context) -> EstimateJobOut:
+    if refused := _not_for_end_users(ctx):
+        return refused
+    token = _bearer(ctx)
+    if not token:
+        return _need_token()
+    from .application import billing
+
+    grant = await _grant(token)
+    _, slug, problem = await _resolve_org(grant)
+    if problem:
+        return problem
+    try:
+        caller = await _member(grant, slug)
+    except HTTPException as exc:
+        return {"error": "could not read the balance", **_refusal(exc)}
+    async with session_maker() as db:
+        body = await billing.balance_of(db, caller, refill=False)
+    cat = catalog_store.load()
+    planned = [(item.endpoint_id.strip(), item.planned_calls) for item in items]
+    bases = list(dict.fromkeys(ep["id"] for endpoint_id, _ in planned
+                               if (ep := _estimate_endpoint(cat, endpoint_id)) is not None))
+    answer = await _estimate_access(grant, slug, ctx, bases)
+    checked = answer is not None
+    access = (answer or {}).get("results") or {}
+    offers = (answer or {}).get("daily_free") or {}
+    rows = []
+    for endpoint_id, calls in planned:
+        ep = _estimate_endpoint(cat, endpoint_id)
+        if checked:
+            offer = offers.get(ep["id"]) if ep is not None else None
+        else:
+            offer = {} if ep is not None and daily_free.is_sponsored(ep) else None
+        rows.append(_estimate_row(cat, endpoint_id, calls, access=access.get(ep["id"]) if ep and checked else None,
+                                  offer=offer, looked_up=checked))
+    totals = _estimate_totals(rows, checked=checked)
+    balance = int(body.get("balance_micro") or 0)
+    shortfall = max(0, totals["estimate_micro"] - balance)
+    whose = await _whose_grant(grant, slug, oauth=_oauth_claims(token) is not None)
+    out: EstimateJobOut = {
+        **whose,
+        "items": [row for row, _ in rows],
+        "totals": totals,
+        "balance_usd": round(balance / 1_000_000, 6),
+        "balance_micro": body.get("balance_micro"),
+        "holds_micro": sum(int(h.get("amount_micro") or 0) for h in body.get("holds") or []),
+        "covers": shortfall == 0,
+        "shortfall_usd": _usd_of(shortfall),
+        "shortfall_micro": shortfall,
+        "covers_max": None if totals["max_micro"] is None else balance >= totals["max_micro"],
+        "covers_note": _covers_note(totals, balance, checked=checked),
+    }
+    if why := (answer or {}).get("daily_free_unsupported"):
+        out["daily_free_note"] = why
+    return out
 
 
 def _allowed_hosts() -> list[str]:

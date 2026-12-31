@@ -837,9 +837,10 @@ async def test_every_tool_declares_what_it_can_do(clients):
     ann = {t.name: t.annotations for t in await server.list_tools()}
     assert set(ann) == {"catalog_search", "catalog_get", "call", "call_media", "resources_list", "balance", "my_tools",
                         "catalog_request", "feedback", "review", "mark", "hub_create", "hub_update",
-                        "hub_mine", "call_result", "task_status"}
+                        "hub_mine", "call_result", "task_status", "estimate_job"}
     assert all(a.title is None for name, a in ann.items() if name != "task_status")
-    for name in ("catalog_search", "catalog_get", "resources_list", "balance", "my_tools", "call_result"):
+    for name in ("catalog_search", "catalog_get", "resources_list", "balance", "my_tools", "call_result",
+                 "estimate_job"):
         a = ann[name]
         assert a and a.read_only_hint is True, name
         assert a.destructive_hint is False and a.open_world_hint is False, name
